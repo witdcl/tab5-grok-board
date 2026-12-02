@@ -1,8 +1,10 @@
 name: Daily Weread Playlist
 
+# 自动巡检：定时看仓库里「今日片单」是否已更新；没有就生成并一直重试。
+# GitHub Pages 是静态站，不会自己跑脚本；真正干活的是本 Actions。
 on:
   schedule:
-    # 北京时间约 07/09/11/13/16/20 点补跑（UTC）；失败任务也会在单次 job 内一直重试
+    # 北京时间约 07/09/11/13/16/20 点巡检（UTC）
     - cron: "0 23 * * *"
     - cron: "0 1 * * *"
     - cron: "0 3 * * *"
@@ -12,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       reason:
-        description: "触发原因"
+        description: "触发原因（仅调试；日常靠上面定时巡检）"
         required: false
         default: "manual"
 
@@ -26,7 +28,7 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    # 单次任务内脚本会一直重试；6 小时内对端恢复即可写完
+    # 发现未更新后，单次任务内会一直重试到写出今日片单（或 6 小时超时，下一班巡检再接）
     timeout-minutes: 360
     steps:
       - name: Checkout
@@ -37,7 +39,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Generate playlist (retry until success)
+      - name: Ensure today playlist (skip if already fresh)
         env:
           WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
@@ -54,7 +56,7 @@ jobs:
           if [ -z "${DEEPSEEK_MODEL:-}" ]; then
             export DEEPSEEK_MODEL="deepseek-chat"
           fi
-          # 脚本内部：HTTP 瞬时失败重试 + 整单失败一直重试到成功（或触及 job 超时）
+          # 已是今日片单 → 直接跳过；否则生成，失败则脚本内一直重试
           python3 tools/weread_board.py --once
 
       - name: Commit docs playlist

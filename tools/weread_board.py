@@ -1427,13 +1427,31 @@ def run_scheduler(httpd: socketserver.TCPServer) -> None:
         httpd.handle_request()
 
 
+def load_day_playlist() -> dict | None:
+    if not DAY_OUT.is_file():
+        return None
+    try:
+        data = json.loads(DAY_OUT.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def generate_once_with_retries() -> dict:
-    """生成并写出今日片单；失败则按间隔一直重试（默认无限，直到成功）。"""
+    """先看今日片单是否已就绪；未更新才生成。失败则按间隔一直重试直到成功。"""
+    if day_playlist_ready_today():
+        day = load_day_playlist() or {}
+        print(
+            f"today playlist already ready date={day.get('date')} "
+            f"updated_at={day.get('updated_at')} count={day.get('count')} → skip"
+        )
+        return day
+
     attempt = 0
     while True:
         attempt += 1
         try:
-            print(f"=== once generate attempt {attempt} ===")
+            print(f"=== once generate attempt {attempt} (today missing/stale) ===")
             day = build_day_playlist(PLAYLIST_SIZE)
             write_day(day)
             return day
