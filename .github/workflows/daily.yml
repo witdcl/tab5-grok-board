@@ -4,13 +4,10 @@ name: Daily Weread Playlist
 # GitHub Pages 是静态站，不会自己跑脚本；真正干活的是本 Actions。
 on:
   schedule:
-    # 北京时间约 07/09/11/13/16/20 点巡检（UTC）
+    # 北京时间 07–22 点每小时巡检一次（已是今日片单则跳过）
+    # UTC 23:00 = 北京 07:00；UTC 00–14 = 北京 08–22
     - cron: "0 23 * * *"
-    - cron: "0 1 * * *"
-    - cron: "0 3 * * *"
-    - cron: "0 5 * * *"
-    - cron: "0 8 * * *"
-    - cron: "0 12 * * *"
+    - cron: "0 0-14 * * *"
   workflow_dispatch:
     inputs:
       reason:
