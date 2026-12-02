@@ -8,7 +8,8 @@
   4. DeepSeek 从候选中定一本；热门划线/简介仍走微信读书；荐读由 AI 写（谈书本身）
   5. 写出 JSON 到 examples/ 与 docs/（GitHub Pages）；Tab5 GET 片单 URL
 
-定时：GitHub Actions 每天 07:00（北京时间）或本机 --serve；Tab5 本地轮播。
+定时：GitHub Actions 每天多次补跑（北京时间）或本机 --serve；Tab5 本地轮播。
+失败会在 HTTP 层与整次 --once 生成层持续重试，直到写出今日片单。
 
 环境变量：
   WEREAD_API_KEY       必填（wrk-...）
@@ -16,6 +17,9 @@
   DEEPSEEK_BASE_URL     必填（中转站根地址，如 https://xxx.com/v1）
   DEEPSEEK_MODEL        默认 deepseek-chat
   WEREAD_BOARD_PORT     默认 8788（仅 --serve）
+  WEREAD_HTTP_RETRIES   单次 HTTP 最大重试次数，默认 8
+  WEREAD_ONCE_RETRY_SEC --once 整单失败后等待秒数，默认 120
+  WEREAD_ONCE_RETRY_MAX --once 最多整单重试次数；0=一直重试直到成功（默认）
 """
 
 from __future__ import annotations
@@ -52,6 +56,9 @@ RETRY_WINDOW_MIN = 90  # 7 点后窗口内可重试生成片单
 RETRY_GAP_SEC = 120
 PORT = int(os.environ.get("WEREAD_BOARD_PORT", "8788"))
 LLM_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+HTTP_RETRIES = max(1, int(os.environ.get("WEREAD_HTTP_RETRIES") or 8))
+ONCE_RETRY_SEC = max(15, int(os.environ.get("WEREAD_ONCE_RETRY_SEC") or 120))
+ONCE_RETRY_MAX = max(0, int(os.environ.get("WEREAD_ONCE_RETRY_MAX") or 0))  # 0=无限
 
 
 def load_settings() -> dict:
@@ -238,31 +245,74 @@ def llm_key() -> str:
     return key
 
 
-def http_json(url: str, body: dict, headers: dict, timeout: int = 60) -> dict:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
+def _transient_http(exc: BaseException) -> bool:
+    """微信读书偶发 499/5xx、超时、断连等视为可重试。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        # HTTPError 也是 URLError 子类，必须先按状态码判断
+        return exc.code in {408, 425, 429, 499, 500, 502, 503, 504} or exc.code >= 500
+    if isinstance(exc, (TimeoutError, ConnectionError, ssl.SSLError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    text = str(exc)
+    return any(
+        token in text for token in ("499", "timed out", "Timeout", "Temporary", "Connection reset")
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data if isinstance(data, dict) else {}
+
+def _retry_sleep(attempt: int, *, base: float = 2.0, cap: float = 60.0) -> None:
+    # 指数退避 + 轻微抖动，避免打崩对端
+    delay = min(cap, base * (2 ** max(0, attempt - 1)))
+    delay = delay * (0.75 + random.random() * 0.5)
+    print(f"retry sleep {delay:.1f}s (attempt {attempt})")
+    time.sleep(delay)
+
+
+def http_json(url: str, body: dict, headers: dict, timeout: int = 60) -> dict:
+    last: BaseException | None = None
+    for attempt in range(1, HTTP_RETRIES + 1):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if attempt >= HTTP_RETRIES or not _transient_http(exc):
+                raise
+            print(f"http transient fail: {exc}")
+            _retry_sleep(attempt)
+    assert last is not None
+    raise last
 
 
 def weread(api_name: str, **params) -> dict:
-    data = http_json(
-        GATEWAY,
-        {"api_name": api_name, "skill_version": SKILL_VERSION, **params},
-        {
-            "Authorization": f"Bearer {api_key()}",
-            "Content-Type": "application/json",
-        },
-        timeout=45,
-    )
-    if data.get("errcode") not in (None, 0):
-        raise RuntimeError(f"{api_name} errcode={data.get('errcode')} {data.get('errmsg')}")
-    return data
+    # 传输层重试在 http_json；这里只对网关 errcode 限流/繁忙再绕几圈
+    last: BaseException | None = None
+    for attempt in range(1, HTTP_RETRIES + 1):
+        data = http_json(
+            GATEWAY,
+            {"api_name": api_name, "skill_version": SKILL_VERSION, **params},
+            {
+                "Authorization": f"Bearer {api_key()}",
+                "Content-Type": "application/json",
+            },
+            timeout=45,
+        )
+        if data.get("errcode") in (None, 0):
+            return data
+        err = RuntimeError(f"{api_name} errcode={data.get('errcode')} {data.get('errmsg')}")
+        last = err
+        if attempt >= HTTP_RETRIES or not _transient_http(err):
+            raise err
+        print(f"weread transient [{api_name}]: {err}")
+        _retry_sleep(attempt)
+    assert last is not None
+    raise last
 
 
 def llm_chat(system: str, user: str, temperature: float = 0.5) -> str:
@@ -286,8 +336,6 @@ def llm_chat(system: str, user: str, temperature: float = 0.5) -> str:
         return (data["choices"][0]["message"]["content"] or "").strip()
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError(f"DeepSeek 回包异常: {data}") from exc
-
-
 def load_history() -> list[dict]:
     if not HISTORY.is_file():
         return []
@@ -392,14 +440,18 @@ def _acceptable(book: dict, on_shelf: set[str], seen: set[str], blocked_series: 
 
 
 def search_ebooks(keyword: str, count: int = 15) -> list[dict]:
-    """/store/search scope=10 电子书，压平为与 enrich 兼容的 book dict。"""
+    """/store/search scope=10 电子书，压平为与 enrich 兼容的 book dict。
+
+    瞬时失败先由 http_json/weread 重试；单关键词仍失败则跳过该词（不拖垮整单），
+    若最终候选为空，由上层 --once 整单重试兜底。
+    """
     kw = (keyword or "").strip()
     if not kw:
         return []
     try:
         data = weread("/store/search", keyword=kw, scope=10, count=count)
     except Exception as exc:  # noqa: BLE001
-        print(f"search fail [{kw}]: {exc}")
+        print(f"search fail [{kw}] after retries: {exc}")
         return []
     out: list[dict] = []
     for group in data.get("results") or []:
@@ -1375,6 +1427,27 @@ def run_scheduler(httpd: socketserver.TCPServer) -> None:
         httpd.handle_request()
 
 
+def generate_once_with_retries() -> dict:
+    """生成并写出今日片单；失败则按间隔一直重试（默认无限，直到成功）。"""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            print(f"=== once generate attempt {attempt} ===")
+            day = build_day_playlist(PLAYLIST_SIZE)
+            write_day(day)
+            return day
+        except Exception as exc:  # noqa: BLE001
+            print(f"once generate failed (attempt {attempt}): {exc}")
+            if ONCE_RETRY_MAX and attempt >= ONCE_RETRY_MAX:
+                raise
+            # 整单失败多半是对端抽风；拉长间隔，避免空转烧额度
+            delay = min(900, ONCE_RETRY_SEC * min(attempt, 5))
+            delay = delay * (0.85 + random.random() * 0.3)
+            print(f"once retry in {delay:.0f}s (max={'∞' if ONCE_RETRY_MAX == 0 else ONCE_RETRY_MAX})")
+            time.sleep(delay)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="微信读书荐书板旁路")
     parser.add_argument("--once", action="store_true", help="立即生成今日 5 本片单后退出")
@@ -1382,8 +1455,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.once or not args.serve:
-        day = build_day_playlist(PLAYLIST_SIZE)
-        write_day(day)
+        generate_once_with_retries()
         if not args.serve:
             print(f"本机预览: http://127.0.0.1:{PORT}/weread_day.json （需 --serve）")
             return

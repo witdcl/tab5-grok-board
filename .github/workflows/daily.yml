@@ -2,8 +2,13 @@ name: Daily Weread Playlist
 
 on:
   schedule:
-    # 北京时间 07:00 ≈ UTC 23:00（无夏令时）
+    # 北京时间约 07/09/11/13/16/20 点补跑（UTC）；失败任务也会在单次 job 内一直重试
     - cron: "0 23 * * *"
+    - cron: "0 1 * * *"
+    - cron: "0 3 * * *"
+    - cron: "0 5 * * *"
+    - cron: "0 8 * * *"
+    - cron: "0 12 * * *"
   workflow_dispatch:
     inputs:
       reason:
@@ -21,7 +26,8 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 单次任务内脚本会一直重试；6 小时内对端恢复即可写完
+    timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,12 +37,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Generate playlist
+      - name: Generate playlist (retry until success)
         env:
           WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
+          WEREAD_HTTP_RETRIES: "8"
+          WEREAD_ONCE_RETRY_SEC: "120"
+          WEREAD_ONCE_RETRY_MAX: "0"
         run: |
           set -euo pipefail
           test -n "${WEREAD_API_KEY:-}" || { echo "缺少 secret WEREAD_API_KEY"; exit 1; }
@@ -45,6 +54,7 @@ jobs:
           if [ -z "${DEEPSEEK_MODEL:-}" ]; then
             export DEEPSEEK_MODEL="deepseek-chat"
           fi
+          # 脚本内部：HTTP 瞬时失败重试 + 整单失败一直重试到成功（或触及 job 超时）
           python3 tools/weread_board.py --once
 
       - name: Commit docs playlist
