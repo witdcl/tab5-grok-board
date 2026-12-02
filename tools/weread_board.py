@@ -8,8 +8,8 @@
   4. DeepSeek 从候选中定一本；热门划线/简介仍走微信读书；荐读由 AI 写（谈书本身）
   5. 写出 JSON 到 examples/ 与 docs/（GitHub Pages）；Tab5 GET 片单 URL
 
-定时：GitHub Actions 每天多次补跑（北京时间）或本机 --serve；Tab5 本地轮播。
-失败会在 HTTP 层与整次 --once 生成层持续重试，直到写出今日片单。
+定时：GitHub Actions 每天北京 07:00 开启；未更新则按最短间隔重试到成功，成功后当天停。
+本机可用 --serve。失败会在 HTTP 层与整次 --once 生成层持续重试，直到写出今日片单。
 
 环境变量：
   WEREAD_API_KEY       必填（wrk-...）
@@ -18,7 +18,7 @@
   DEEPSEEK_MODEL        默认 deepseek-chat
   WEREAD_BOARD_PORT     默认 8788（仅 --serve）
   WEREAD_HTTP_RETRIES   单次 HTTP 最大重试次数，默认 8
-  WEREAD_ONCE_RETRY_SEC --once 整单失败后等待秒数，默认 120
+  WEREAD_ONCE_RETRY_SEC --once 整单失败后固定等待秒数（最小间隔），默认 60
   WEREAD_ONCE_RETRY_MAX --once 最多整单重试次数；0=一直重试直到成功（默认）
 """
 
@@ -57,7 +57,7 @@ RETRY_GAP_SEC = 120
 PORT = int(os.environ.get("WEREAD_BOARD_PORT", "8788"))
 LLM_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
 HTTP_RETRIES = max(1, int(os.environ.get("WEREAD_HTTP_RETRIES") or 8))
-ONCE_RETRY_SEC = max(15, int(os.environ.get("WEREAD_ONCE_RETRY_SEC") or 120))
+ONCE_RETRY_SEC = max(15, int(os.environ.get("WEREAD_ONCE_RETRY_SEC") or 60))
 ONCE_RETRY_MAX = max(0, int(os.environ.get("WEREAD_ONCE_RETRY_MAX") or 0))  # 0=无限
 
 
@@ -1437,8 +1437,17 @@ def load_day_playlist() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def in_daily_retry_window() -> bool:
+    """北京时间 ≥ 设定开启点（默认 7 点）才继续当日重试；凌晨停，等次日再开。"""
+    return now_bj().hour >= DAILY_HOUR
+
+
 def generate_once_with_retries() -> dict:
-    """先看今日片单是否已就绪；未更新才生成。失败则按间隔一直重试直到成功。"""
+    """先看今日片单是否已就绪；未更新才生成。
+
+    失败则按固定最短间隔重试，直到成功；若已过到次日凌晨（<07:00）则停止，
+    交给第二天 07:00 的定时任务再开。
+    """
     if day_playlist_ready_today():
         day = load_day_playlist() or {}
         print(
@@ -1447,22 +1456,35 @@ def generate_once_with_retries() -> dict:
         )
         return day
 
+    if not in_daily_retry_window():
+        raise SystemExit(
+            f"BJ {now_bj().strftime('%H:%M')} < {DAILY_HOUR:02d}:00，今日窗口未开，等待定时任务"
+        )
+
     attempt = 0
     while True:
+        if not in_daily_retry_window():
+            raise SystemExit(
+                f"已到次日凌晨 BJ {now_bj().strftime('%H:%M')}，停止重试，等 {DAILY_HOUR:02d}:00 再开"
+            )
         attempt += 1
         try:
             print(f"=== once generate attempt {attempt} (today missing/stale) ===")
             day = build_day_playlist(PLAYLIST_SIZE)
             write_day(day)
             return day
+        except SystemExit:
+            raise
         except Exception as exc:  # noqa: BLE001
             print(f"once generate failed (attempt {attempt}): {exc}")
             if ONCE_RETRY_MAX and attempt >= ONCE_RETRY_MAX:
                 raise
-            # 整单失败多半是对端抽风；拉长间隔，避免空转烧额度
-            delay = min(900, ONCE_RETRY_SEC * min(attempt, 5))
-            delay = delay * (0.85 + random.random() * 0.3)
-            print(f"once retry in {delay:.0f}s (max={'∞' if ONCE_RETRY_MAX == 0 else ONCE_RETRY_MAX})")
+            # 固定最短间隔（默认 60s），成功前一直按这个节奏重试
+            delay = float(ONCE_RETRY_SEC)
+            print(
+                f"once retry in {delay:.0f}s "
+                f"(min interval, max={'∞' if ONCE_RETRY_MAX == 0 else ONCE_RETRY_MAX})"
+            )
             time.sleep(delay)
 
 

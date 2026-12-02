@@ -1,22 +1,22 @@
 name: Daily Weread Playlist
 
-# 自动巡检：定时看仓库里「今日片单」是否已更新；没有就生成并一直重试。
-# GitHub Pages 是静态站，不会自己跑脚本；真正干活的是本 Actions。
+# 每天北京 07:00 开一次：若今日片单未就绪，按最短间隔一直重试到成功；
+# 成功后当天不再巡检。若本 job 超时/失败且当天 07:00 后仍未就绪，自动续跑同一工作流。
+# Pages 是静态站；真正干活的是本 Actions。
 on:
   schedule:
-    # 北京时间 07–22 点每小时巡检一次（已是今日片单则跳过）
-    # UTC 23:00 = 北京 07:00；UTC 00–14 = 北京 08–22
+    # 仅北京时间 07:00（UTC 23:00）开启当日任务
     - cron: "0 23 * * *"
-    - cron: "0 0-14 * * *"
   workflow_dispatch:
     inputs:
       reason:
-        description: "触发原因（仅调试；日常靠上面定时巡检）"
+        description: "调试用；日常只靠每天 07:00 开启，成功后当天不再开"
         required: false
         default: "manual"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: weread-daily
@@ -25,7 +25,7 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    # 发现未更新后，单次任务内会一直重试到写出今日片单（或 6 小时超时，下一班巡检再接）
+    # GitHub 托管上限 6h；超时则由下方步骤在白天自动续跑
     timeout-minutes: 360
     steps:
       - name: Checkout
@@ -36,14 +36,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Ensure today playlist (skip if already fresh)
+      - name: Generate today playlist until success
         env:
           WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
           WEREAD_HTTP_RETRIES: "8"
-          WEREAD_ONCE_RETRY_SEC: "120"
+          # 整单失败后固定最短间隔重试（秒），不拉长
+          WEREAD_ONCE_RETRY_SEC: "60"
           WEREAD_ONCE_RETRY_MAX: "0"
         run: |
           set -euo pipefail
@@ -53,7 +54,8 @@ jobs:
           if [ -z "${DEEPSEEK_MODEL:-}" ]; then
             export DEEPSEEK_MODEL="deepseek-chat"
           fi
-          # 已是今日片单 → 直接跳过；否则生成，失败则脚本内一直重试
+          # 已是今日 → 跳过并成功结束（当天不再续跑）
+          # 否则按 60s 间隔一直重试到写出今日片单
           python3 tools/weread_board.py --once
 
       - name: Commit docs playlist
@@ -73,8 +75,55 @@ jobs:
         if: success()
         run: |
           set -euo pipefail
-          # 旧固件若仍指向 jsDelivr @main，推送后主动清缓存，避免与 Pages 脱节
           for path in docs/weread_day.json docs/weread_book.json; do
             curl -fsS "https://purge.jsdelivr.net/gh/witdcl/tab5-grok-board@main/${path}" || true
             echo
           done
+
+      # 成功则不跑本步。失败/超时且北京时间仍 ≥07:00、今日片单仍缺 → 自动续跑；
+      # 过了当天凌晨到次日 07:00 前不续跑，等明天定时再开。
+      - name: Continue today until success
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import subprocess
+          import sys
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          tz = timezone(timedelta(hours=8))
+          now = datetime.now(tz)
+          today = now.strftime("%Y-%m-%d")
+          path = Path("docs/weread_day.json")
+          ready = False
+          if path.is_file():
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  books = data.get("books") or []
+                  ready = data.get("date") == today and len(books) >= 1
+              except Exception as exc:  # noqa: BLE001
+                  print(f"read day json failed: {exc}")
+
+          if ready:
+              print(f"today already ready ({today}), stop for the day")
+              sys.exit(0)
+          if now.hour < 7:
+              print(f"BJ {now.strftime('%H:%M')} < 07:00, wait for tomorrow's schedule")
+              sys.exit(0)
+
+          print(f"today still missing at BJ {now.strftime('%Y-%m-%d %H:%M')}, requeue workflow")
+          subprocess.check_call(
+              [
+                  "gh",
+                  "workflow",
+                  "run",
+                  "Daily Weread Playlist",
+                  "-f",
+                  "reason=continue-until-success",
+              ]
+          )
+          PY
