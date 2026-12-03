@@ -8,7 +8,7 @@
   4. DeepSeek 从候选中定一本；热门划线/简介仍走微信读书；荐读由 AI 写（谈书本身）
   5. 写出 JSON 到 examples/ 与 docs/（GitHub Pages）；Tab5 GET 片单 URL
 
-定时：GitHub Actions 每天北京 07:00 开启；未更新则按最短间隔重试到成功，成功后当天停。
+定时：GitHub Actions 北京 07–22 每小时轮询；未更新则按最短间隔重试到成功，已更新则当日后续轮询空跳过。
 本机可用 --serve。失败会在 HTTP 层与整次 --once 生成层持续重试，直到写出今日片单。
 
 环境变量：

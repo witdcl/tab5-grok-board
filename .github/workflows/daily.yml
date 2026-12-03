@@ -1,16 +1,18 @@
 name: Daily Weread Playlist
 
-# 每天北京 07:00 开一次：若今日片单未就绪，按最短间隔一直重试到成功；
-# 成功后当天不再巡检。若本 job 超时/失败且当天 07:00 后仍未就绪，自动续跑同一工作流。
-# Pages 是静态站；真正干活的是本 Actions。
+# 北京时间 07–22 每小时轮询一次仓库里的「今日片单」：
+# - 已更新 → 立刻结束（当日后续整点仍会触发，但秒级跳过，不再生成/续跑）
+# - 未更新 → 按 60s 最短间隔连续重试，直到写出并推送成功
+# GitHub 无法中途取消当天剩余 cron，跳过 = 实效上的「去掉当日轮询工作」。
 on:
   schedule:
-    # 仅北京时间 07:00（UTC 23:00）开启当日任务
+    # UTC 23:00 = 北京 07:00；UTC 00–14 = 北京 08–22
     - cron: "0 23 * * *"
+    - cron: "0 0-14 * * *"
   workflow_dispatch:
     inputs:
       reason:
-        description: "调试用；日常只靠每天 07:00 开启，成功后当天不再开"
+        description: "调试用；日常靠每小时轮询"
         required: false
         default: "manual"
 
@@ -25,25 +27,65 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    # GitHub 托管上限 6h；超时则由下方步骤在白天自动续跑
     timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Poll today playlist
+        id: poll
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import os
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          tz = timezone(timedelta(hours=8))
+          now = datetime.now(tz)
+          today = now.strftime("%Y-%m-%d")
+          path = Path("docs/weread_day.json")
+          ready = False
+          detail = "missing"
+          if path.is_file():
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  books = data.get("books") or []
+                  count = int(data.get("count") or len(books))
+                  ready = data.get("date") == today and count >= 5 and len(books) >= 5
+                  detail = f"date={data.get('date')} updated_at={data.get('updated_at')} count={count}"
+              except Exception as exc:  # noqa: BLE001
+                  detail = f"read_error={exc}"
+
+          need = "true"
+          if now.hour < 7:
+              need = "false"
+              print(f"BJ {now.strftime('%H:%M')} < 07:00, skip until morning poll")
+          elif ready:
+              need = "false"
+              print(f"今日已更新，跳过本小时：{detail}")
+          else:
+              print(f"今日未更新，开始连续重试：{detail}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"need={need}\n")
+          PY
+
       - name: Setup Python
+        if: steps.poll.outputs.need == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Generate today playlist until success
+      - name: Generate until success
+        if: steps.poll.outputs.need == 'true'
         env:
           WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
           WEREAD_HTTP_RETRIES: "8"
-          # 整单失败后固定最短间隔重试（秒），不拉长
           WEREAD_ONCE_RETRY_SEC: "60"
           WEREAD_ONCE_RETRY_MAX: "0"
         run: |
@@ -54,11 +96,10 @@ jobs:
           if [ -z "${DEEPSEEK_MODEL:-}" ]; then
             export DEEPSEEK_MODEL="deepseek-chat"
           fi
-          # 已是今日 → 跳过并成功结束（当天不再续跑）
-          # 否则按 60s 间隔一直重试到写出今日片单
           python3 tools/weread_board.py --once
 
       - name: Commit docs playlist
+        if: steps.poll.outputs.need == 'true'
         run: |
           set -euo pipefail
           git config user.name "weread-board-bot"
@@ -72,7 +113,7 @@ jobs:
           fi
 
       - name: Purge jsDelivr @main mirrors
-        if: success()
+        if: success() && steps.poll.outputs.need == 'true'
         run: |
           set -euo pipefail
           for path in docs/weread_day.json docs/weread_book.json; do
@@ -80,10 +121,9 @@ jobs:
             echo
           done
 
-      # 成功则不跑本步。失败/超时且北京时间仍 ≥07:00、今日片单仍缺 → 自动续跑；
-      # 过了当天凌晨到次日 07:00 前不续跑，等明天定时再开。
-      - name: Continue today until success
-        if: failure() || cancelled()
+      # 生成中失败/超时：白天自动续跑；已更新或凌晨则不再续
+      - name: Continue until success
+        if: (failure() || cancelled()) && steps.poll.outputs.need == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -104,18 +144,19 @@ jobs:
               try:
                   data = json.loads(path.read_text(encoding="utf-8"))
                   books = data.get("books") or []
-                  ready = data.get("date") == today and len(books) >= 1
+                  count = int(data.get("count") or len(books))
+                  ready = data.get("date") == today and count >= 5 and len(books) >= 5
               except Exception as exc:  # noqa: BLE001
                   print(f"read day json failed: {exc}")
 
           if ready:
-              print(f"today already ready ({today}), stop for the day")
+              print(f"today already ready ({today}), stop")
               sys.exit(0)
           if now.hour < 7:
-              print(f"BJ {now.strftime('%H:%M')} < 07:00, wait for tomorrow's schedule")
+              print(f"BJ {now.strftime('%H:%M')} < 07:00, wait for morning poll")
               sys.exit(0)
 
-          print(f"today still missing at BJ {now.strftime('%Y-%m-%d %H:%M')}, requeue workflow")
+          print(f"still missing at BJ {now.strftime('%Y-%m-%d %H:%M')}, requeue")
           subprocess.check_call(
               [
                   "gh",
