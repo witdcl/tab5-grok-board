@@ -6,9 +6,10 @@ name: Daily Weread Playlist
 # GitHub 无法中途取消当天剩余 cron，跳过 = 实效上的「去掉当日轮询工作」。
 on:
   schedule:
-    # UTC 23:00 = 北京 07:00；UTC 00–14 = 北京 08–22
-    - cron: "0 23 * * *"
-    - cron: "0 0-14 * * *"
+    # 错开整点，降低 GitHub Actions 高峰延迟/漏跑
+    # UTC 23:17 ≈ 北京 07:17；UTC 00–14 的 :17 ≈ 北京 08–22 点
+    - cron: "17 23 * * *"
+    - cron: "17 0-14 * * *"
   workflow_dispatch:
     inputs:
       reason:
