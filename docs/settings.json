@@ -3,7 +3,6 @@
   "daily_hour": 7,
   "timezone": "Asia/Shanghai",
   "lanes": [
-    "poetry",
     "society",
     "essay",
     "reportage",
@@ -12,6 +11,7 @@
     "world_lit",
     "literature",
     "art",
+    "poetry",
     "scifi",
     "history",
     "biography",
@@ -46,8 +46,8 @@
   "display": {
     "page_seconds": 30,
     "book_seconds": 90,
-    "preview_page_seconds": 7,
-    "brightness": 100
+    "brightness": 100,
+    "preview_page_seconds": 7
   },
   "power": {
     "enabled": true,
