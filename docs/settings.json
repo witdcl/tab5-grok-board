@@ -19,10 +19,10 @@
     "philosophy",
     "psychology",
     "finance",
-    "science",
     "computer",
     "nature",
-    "politics"
+    "politics",
+    "science"
   ],
   "blacklist": [
     "children",
